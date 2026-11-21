@@ -13,8 +13,19 @@ from torch import nn
 from torch.optim import Adam
 from torch.optim.lr_scheduler import StepLR
 
-from regression_model import NormalizedRegressor
-from preprocess import prepare_data, get_global_norm_stats
+from regression_model import NormalizationStats, NormalizedRegressor
+from preprocess import prepare_data
+
+
+def compute_norm_stats(targets: torch.Tensor) -> NormalizationStats:
+    """Mean/std of the TRAINING lat/lon, used to standardize the targets."""
+    lat, lon = targets[:, 0].double(), targets[:, 1].double()
+    return NormalizationStats(
+        lat_mean=float(lat.mean()),
+        lat_std=float(lat.std(unbiased=False).clamp(min=1e-6)),  # clamp avoids divide-by-zero
+        lon_mean=float(lon.mean()),
+        lon_std=float(lon.std(unbiased=False).clamp(min=1e-6)),
+    )
 
 
 def haversine_distance_meters(a: Iterable[float], b: Iterable[float]) -> float:
@@ -133,7 +144,7 @@ def parse_args() -> argparse.Namespace:
     parser.set_defaults(shuffle=True)
     parser.add_argument(
         "--output",
-        default="model.pth",
+        default="regression_model.pth",  # not model.pth, so the course weights aren't overwritten
         help="Checkpoint path.",
     )
     return parser.parse_args()
@@ -154,11 +165,14 @@ def main() -> None:
     train_inputs, train_targets = prepare_data(args.train_dir)
     val_inputs, val_targets = prepare_data(args.val_dir)
 
-    stats = get_global_norm_stats()
+    stats = compute_norm_stats(train_targets)
     model = NormalizedRegressor(pretrained=True)
     model.set_normalization(stats)
     model = model.to(device)
-    print(stats.lat_mean, stats.lat_std, stats.lon_mean, stats.lon_std)
+    # These must be copied into regression_model.py (Model.__init__) for grading
+    print("Paste into regression_model.py:")
+    print(f"    lat_mean={stats.lat_mean!r},\n    lat_std={stats.lat_std!r},")
+    print(f"    lon_mean={stats.lon_mean!r},\n    lon_std={stats.lon_std!r},")
     criterion = nn.MSELoss()
     optimizer = Adam(model.parameters(), lr=args.lr)
     scheduler = StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
