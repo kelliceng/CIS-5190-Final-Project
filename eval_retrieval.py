@@ -10,20 +10,23 @@ Usage:
     python eval_retrieval.py --csv train/metadata.csv --exclude-radius 10
 """
 import argparse
+import math
 
 import pandas as pd
 import torch
 
 from build_index import embed_all, load_imagenet_backbone
 from model import TOP_K, Model, knn_gps
-from preprocess import _resolve_column, prepare_data
+from preprocess import prepare_data
+
+PATH_COLUMNS = ["image_path", "filepath", "image", "path", "file_name"]
 
 
-def haversine_m(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Distance in meters between [N, 2] lat/lon tensors (same formula as the grader)."""
-    lat1, lon1, lat2, lon2 = (torch.deg2rad(t) for t in (a[:, 0], a[:, 1], b[:, 0], b[:, 1]))
-    h = torch.sin((lat2 - lat1) / 2) ** 2 + torch.cos(lat1) * torch.cos(lat2) * torch.sin((lon2 - lon1) / 2) ** 2
-    return 2 * 6_371_000 * torch.asin(torch.sqrt(h))
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Distance in meters between two GPS points (same formula as the grader)."""
+    lat1, lon1, lat2, lon2 = map(math.radians, (lat1, lon1, lat2, lon2))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 2 * 6_371_000 * math.asin(math.sqrt(h))
 
 
 def main() -> None:
@@ -35,38 +38,48 @@ def main() -> None:
 
     X, y = prepare_data(args.csv)
     gps = y.double()
-    n = len(gps)
+    coords = gps.tolist()  # [[lat, lon], ...]
 
     df = pd.read_csv(args.csv)
-    names = df[_resolve_column(df.columns.tolist(), ["image_path", "filepath", "image", "path", "file_name"])]
+    name_col = next(c for c in PATH_COLUMNS if c in df.columns)
+    names = df[name_col].tolist()
 
     model = Model()
     load_imagenet_backbone(model)
     model.eval()
     feats = embed_all(model, X)
 
-    # Hide each photo from itself (and from photos within the radius)
-    sims = feats @ feats.T
-    pair_dists = haversine_m(gps.repeat_interleave(n, 0), gps.repeat(n, 1)).view(n, n)
-    hidden = torch.eye(n, dtype=torch.bool) | (pair_dists < args.exclude_radius)
-    sims[hidden] = float("-inf")
-
-    has_candidates = ~hidden.all(dim=1)
-    preds = knn_gps(sims[has_candidates], gps, k=args.k)
-    errors = haversine_m(preds, gps[has_candidates])
-
-    # Trivial baseline: guess the average location of the visible photos
-    mean_preds = torch.stack([gps[~hidden[i]].mean(dim=0) for i in range(n) if has_candidates[i]])
-    mean_errors = haversine_m(mean_preds, gps[has_candidates])
-
+    retrieval_errors, mean_errors, skipped = [], [], 0
     print(f"{'photo':<16}{'retrieval (m)':>15}{'mean guess (m)':>16}")
-    for name, err, mean_err in zip(names[has_candidates.numpy()], errors, mean_errors):
-        print(f"{name:<16}{err:>15.1f}{mean_err:>16.1f}")
 
-    skipped = n - int(has_candidates.sum())
+    for i, (lat, lon) in enumerate(coords):
+        # Photos the model is allowed to use: every OTHER photo outside the radius
+        others = [
+            j for j in range(len(coords))
+            if j != i and haversine_m(lat, lon, *coords[j]) >= args.exclude_radius
+        ]
+        if not others:
+            skipped += 1
+            continue
+
+        # Retrieval: compare this photo to the allowed ones and average their GPS
+        sims = feats[i] @ feats[others].T
+        pred_lat, pred_lon = knn_gps(sims.unsqueeze(0), gps[others], k=args.k)[0].tolist()
+        retrieval_err = haversine_m(lat, lon, pred_lat, pred_lon)
+
+        # Trivial baseline: guess the average location of the allowed photos
+        avg_lat, avg_lon = gps[others].mean(dim=0).tolist()
+        mean_err = haversine_m(lat, lon, avg_lat, avg_lon)
+
+        retrieval_errors.append(retrieval_err)
+        mean_errors.append(mean_err)
+        print(f"{names[i]:<16}{retrieval_err:>15.1f}{mean_err:>16.1f}")
+
     if skipped:
         print(f"\nSkipped {skipped} photo(s): nothing left outside the exclude radius.")
-    print(f"\nRetrieval:  mean {errors.mean():.1f} m, median {errors.median():.1f} m")
+
+    retrieval_errors, mean_errors = torch.tensor(retrieval_errors), torch.tensor(mean_errors)
+    print(f"\nRetrieval:  mean {retrieval_errors.mean():.1f} m, median {retrieval_errors.median():.1f} m")
     print(f"Mean guess: mean {mean_errors.mean():.1f} m, median {mean_errors.median():.1f} m")
 
 

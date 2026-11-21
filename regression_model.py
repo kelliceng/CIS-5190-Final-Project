@@ -97,10 +97,10 @@ class Model(nn.Module):
         self.device = self._resolve_device(device)
         self.transform = get_inference_transform()
         self.normalization = NormalizationStats(
-            lat_mean=39.951938629150390,
-            lat_std=0.0006589124677702785,
-            lon_mean=-75.19157409667969,
-            lon_std=0.00034724801662378013,
+            lat_mean=39.95171442667643,
+            lat_std=0.0007472127821520257,
+            lon_mean=-75.19142868041992,
+            lon_std=0.0007286855428027611,
         )
         self.model = ResNetGPSRegressor(pretrained=True).to(self.device)
         self._load_weights(weights_path)
@@ -125,10 +125,10 @@ class Model(nn.Module):
         checkpoint = torch.load(path, map_location=self.device)
         self.model.load_state_dict(checkpoint)
         self.normalization = NormalizationStats(
-            lat_mean=39.951938629150390,
-            lat_std=0.0006589124677702785,
-            lon_mean=-75.19157409667969,
-            lon_std=0.00034724801662378013,
+            lat_mean=39.95171442667643,
+            lat_std=0.0007472127821520257,
+            lon_mean=-75.19142868041992,
+            lon_std=0.0007286855428027611,
             )
 
     def eval(self) -> None:

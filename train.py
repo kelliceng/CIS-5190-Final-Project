@@ -171,8 +171,10 @@ def main() -> None:
     model = model.to(device)
     # These must be copied into regression_model.py (Model.__init__) for grading
     print("Paste into regression_model.py:")
-    print(f"    lat_mean={stats.lat_mean!r},\n    lat_std={stats.lat_std!r},")
-    print(f"    lon_mean={stats.lon_mean!r},\n    lon_std={stats.lon_std!r},")
+    print(f"    lat_mean={stats.lat_mean},")
+    print(f"    lat_std={stats.lat_std},")
+    print(f"    lon_mean={stats.lon_mean},")
+    print(f"    lon_std={stats.lon_std},")
     criterion = nn.MSELoss()
     optimizer = Adam(model.parameters(), lr=args.lr)
     scheduler = StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
