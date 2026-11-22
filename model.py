@@ -1,19 +1,30 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Sequence
 
 import torch
-from PIL import Image
-from torch import nn
-from torchvision import models, transforms
 
+# ImageOps extra utilities
+from PIL import Image, ImageOps
+from torch import nn
+from torchvision import transforms
+
+# pretrained DINOv2 vision transformer, pretrained weights
+import timm
+# PyTorch operations
+from torch.nn import functional as F
 
 IMAGE_MEAN = [0.485, 0.456, 0.406]
 IMAGE_STD = [0.229, 0.224, 0.225]
 IMAGE_SIZE = (224, 224)
-DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("model.pth")
+DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("dinov2_retrieval.pth")
+
+# dino model
+MODEL_NAME = "vit_small_patch14_dinov2.lvd142m"
+MAX_REFERENCES = 2048
+
+# proper sizing
 def get_inference_transform() -> transforms.Compose:
     """Deterministic preprocessing used at inference time."""
     return transforms.Compose(
@@ -24,85 +35,149 @@ def get_inference_transform() -> transforms.Compose:
         ]
     )
 
+# dino encoder
+class DINOv2Retriever(nn.Module):
 
-@dataclass(frozen=True)
-class NormalizationStats:
-    lat_mean: float = 0.0
-    lat_std: float = 1.0
-    lon_mean: float = 0.0
-    lon_std: float = 1.0
-
-
-class ResNetGPSRegressor(nn.Module):
-    """ResNet18 regressor that predicts latitude and longitude."""
-
-    def __init__(self, pretrained: bool = True) -> None:
+    def __init__(
+        self,
+        pretrained: bool = False,
+        top_k: int = 1,
+        temperature: float = 0.07
+    ) -> None:
         super().__init__()
-        if pretrained:
-            try:
-                backbone = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-            except AttributeError:
-                backbone = models.resnet18(pretrained=True)
-        else:
-            backbone = models.resnet18(weights=None)
 
-        in_features = backbone.fc.in_features
-        backbone.fc = nn.Linear(in_features, 2)
-        self.backbone = backbone
+        self.encoder = timm.create_model(
+            MODEL_NAME,
+            pretrained=pretrained,
+            num_classes=0,
+            img_size=IMAGE_SIZE[0]
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.backbone(x)
+        # don't fully retrain
+        for parameter in self.encoder.parameters():
+            parameter.requires_grad_(False)
 
+        feature_dim = self.encoder.num_features
 
-class NormalizedRegressor(nn.Module):
-    """
-    Wraps ResNetGPSRegressor and applies denormalization automatically in eval mode.
-    Provides helpers to normalize/denormalize targets consistently for training.
-    """
-    def __init__(self, pretrained: bool = True, normalization: NormalizationStats | None = None) -> None:
-        super().__init__()
-        self.backbone = ResNetGPSRegressor(pretrained=pretrained)
-        self.normalization = normalization or NormalizationStats()
+        self.register_buffer(
+            "reference_embeddings",
+            torch.zeros(MAX_REFERENCES, feature_dim)
+        )
 
-    def set_normalization(self, stats: NormalizationStats) -> None:
-        self.normalization = stats
+        self.register_buffer(
+            "reference_coordinates",
+            torch.zeros(MAX_REFERENCES, 2)
+        )
 
-    def _denormalize(self, preds: torch.Tensor) -> torch.Tensor:
-        stats = self.normalization
-        scales = torch.tensor([stats.lat_std, stats.lon_std], device=preds.device, dtype=preds.dtype)
-        shifts = torch.tensor([stats.lat_mean, stats.lon_mean], device=preds.device, dtype=preds.dtype)
-        return preds * scales + shifts
+        self.register_buffer(
+            "reference_count",
+            torch.tensor(0, dtype=torch.long)
+        )
 
-    def normalize_targets(self, targets: torch.Tensor) -> torch.Tensor:
-        stats = self.normalization
-        means = torch.tensor([stats.lat_mean, stats.lon_mean], device=targets.device, dtype=targets.dtype)
-        stds = torch.tensor([stats.lat_std, stats.lon_std], device=targets.device, dtype=targets.dtype)
-        return (targets - means) / stds
+        self.register_buffer(
+            "retrieval_k",
+            torch.tensor(top_k, dtype=torch.long)
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        preds = self.backbone(x)
-        if not self.training:
-            return self._denormalize(preds)
-        return preds
+        self.register_buffer(
+            "temperature",
+            torch.tensor(float(temperature))
+        )
 
+    # images to feature vectors
+    def encode(self, images: torch.Tensor) -> torch.Tensor:
+        features = self.encoder(images)
+        return F.normalize(features, dim=-1)
+
+    @torch.no_grad()
+    def set_reference_data(
+        self,
+        embeddings: torch.Tensor,
+        coordinates: torch.Tensor
+    ) -> None:
+
+        if embeddings.ndim != 2 or coordinates.shape != (len(embeddings), 2):
+            raise ValueError("Expected embeddings [N,D] and coordinates [N,2]")
+
+        n = len(embeddings)
+
+        if n == 0 or n > MAX_REFERENCES:
+            raise ValueError(f"Invalid reference count: {n}")
+
+        if embeddings.shape[1] != self.reference_embeddings.shape[1]:
+            raise ValueError("Embedding dimension mismatch")
+
+        if not torch.isfinite(embeddings).all() or not torch.isfinite(coordinates).all():
+            raise ValueError("Reference data contains non-finite values")
+
+        self.reference_embeddings.zero_()
+        self.reference_coordinates.zero_()
+
+        self.reference_embeddings[:n].copy_(
+            F.normalize(
+                embeddings.to(self.reference_embeddings),
+                dim=-1
+            )
+        )
+
+        self.reference_coordinates[:n].copy_(
+            coordinates.to(self.reference_coordinates)
+        )
+
+        self.reference_count.fill_(n)
+
+    # coordinate prediction with nn
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        n = int(self.reference_count.item())
+
+        if n == 0:
+            raise RuntimeError("No reference images loaded.")
+
+        # encode query images
+        query_embeddings = self.encode(images)
+
+        # compare against stored reference embeddings
+        similarities = (
+            query_embeddings @ self.reference_embeddings[:n].T
+        )
+
+        # select the top-k nearest neighbors
+        k = min(int(self.retrieval_k.item()), n)
+        scores, indices = similarities.topk(k, dim=1)
+
+        # retrieve the coordinates of neighbors
+        candidates = self.reference_coordinates[indices]
+
+        # Weight neighbors by similarity
+        weights = torch.softmax(
+            scores / self.temperature,
+            dim=1
+        )
+
+        # return weighted average GPS coordinates
+        return (
+            candidates * weights.unsqueeze(-1)
+        ).sum(dim=1)
 
 class Model(nn.Module):
     """
     Submission-ready model that mirrors the template requirements.
     """
 
-    def __init__(self, weights_path: str | Path | None = None, device: str | torch.device | None = None, *args,
-                 **kwargs) -> None:
+    def __init__(
+        self,
+        weights_path: str | Path | None = None,
+        device: str | torch.device | None = None,
+        *args,
+        **kwargs
+    ) -> None:
         super().__init__(*args, **kwargs)
+
         self.device = self._resolve_device(device)
         self.transform = get_inference_transform()
-        self.normalization = NormalizationStats(
-            lat_mean=39.951938629150390,
-            lat_std=0.0006589124677702785,
-            lon_mean=-75.19157409667969,
-            lon_std=0.00034724801662378013,
-        )
-        self.model = ResNetGPSRegressor(pretrained=True).to(self.device)
+
+        self.model = DINOv2Retriever(pretrained=False).to(self.device)
+
         self._load_weights(weights_path)
         self.model.eval()
 
@@ -118,30 +193,42 @@ class Model(nn.Module):
 
     def _load_weights(self, weights_path: str | Path | None) -> None:
         path = Path(weights_path) if weights_path else DEFAULT_WEIGHTS_PATH
+
         if not path.exists():
-            # Leave randomly initialized weights so that predict still runs.
             return
 
-        checkpoint = torch.load(path, map_location=self.device)
-        self.model.load_state_dict(checkpoint)
-        self.normalization = NormalizationStats(
-            lat_mean=39.951938629150390,
-            lat_std=0.0006589124677702785,
-            lon_mean=-75.19157409667969,
-            lon_std=0.00034724801662378013,
-            )
+        checkpoint = torch.load(
+            path,
+            map_location=self.device,
+            weights_only=True
+        )
 
-    def eval(self) -> None:
-        self.model.eval()
+        state_dict = checkpoint.get("state_dict", checkpoint)
+
+        state_dict = {
+            key.removeprefix("model."): value
+            for key, value in state_dict.items()
+        }
+
+        self.model.load_state_dict(state_dict, strict=True)
+
+    def eval(self) -> Model:
+        super().eval()
+        return self
 
     def _prepare_tensor(self, sample: Any) -> torch.Tensor:
         if isinstance(sample, torch.Tensor):
             return sample
+        
         if isinstance(sample, (str, Path)):
-            image = Image.open(sample).convert("RGB")
-            return self.transform(image)
+            with Image.open(sample) as image:
+                image = ImageOps.exif_transpose(image).convert("RGB")
+                return self.transform(image)
+
         if isinstance(sample, Image.Image):
-            return self.transform(sample)
+            image = ImageOps.exif_transpose(sample).convert("RGB")
+            return self.transform(image)
+        
         if isinstance(sample, dict):
             if "image" in sample:
                 return self._prepare_tensor(sample["image"])
@@ -152,22 +239,21 @@ class Model(nn.Module):
             return self._prepare_tensor(sample[0])
         raise TypeError(f"Unsupported sample type: {type(sample)}")
 
-    def _denormalize(self, preds: torch.Tensor) -> torch.Tensor:
-        stats = self.normalization
-        scales = torch.tensor([stats.lat_std, stats.lon_std], device=preds.device)
-        shifts = torch.tensor([stats.lat_mean, stats.lon_mean], device=preds.device)
-        return preds * scales + shifts
-
     def predict(self, batch: Iterable[Any]) -> List[Any]:
-        tensors = torch.stack([self._prepare_tensor(sample) for sample in batch])
-        tensors = tensors.to(self.device)
+        tensors = [
+            self._prepare_tensor(sample)
+            for sample in batch
+        ]
 
-        with torch.no_grad():
-            preds = self.model(tensors)
-            preds = self._denormalize(preds).cpu().tolist()
+        if not tensors:
+            return []
 
-        return preds
+        inputs = torch.stack(tensors).to(self.device)
 
+        with torch.inference_mode():
+            predictions = self.model(inputs)
+
+        return predictions.cpu().tolist()
 
 def get_model() -> Model:
     return Model()
