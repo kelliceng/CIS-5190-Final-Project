@@ -2,11 +2,14 @@
 Retrieval model for Img2GPS.
 
 Instead of regressing coordinates, we embed every training photo with a
-pretrained ResNet-18 and store (embedding, GPS) pairs inside the model.
+pretrained ResNet-50 and store (embedding, GPS) pairs inside the model.
 At test time we find the most similar training photos and average their GPS,
 weighted by similarity.
+
+The final guess blends that with the professor's baseline regressor (course
+starter weights), which never guesses very close but also rarely very far.
 """
-from typing import Any, Iterable, List
+from typing import Any, Iterable, List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -15,11 +18,27 @@ from torchvision import models
 
 # Must equal the number of photos in the index (build_index.py checks this).
 # The grader only loads saved tensors whose shape matches, so this can't be dynamic.
-INDEX_SIZE = 450
-EMBED_DIM = 512
+INDEX_SIZE = 534
+EMBED_DIM = 2048  # ResNet-50 feature size
 
-TOP_K = 5
-TEMPERATURE = 0.05  # lower = trust the closest match more
+TOP_K = 20
+TEMPERATURE = 0.02  # lower = trust the closest match more
+
+# Center of the course's own data (hard-coded in the professor's baseline model.py).
+# When a test photo has no true match, a far-away look-alike can be 200 m off, so we
+# pull every guess part of the way toward this center. 1.0 = no pull, 0.0 = always center.
+COURSE_CENTER = (39.951938629150390, -75.19157409667969)
+KEEP_LAT = 1.0
+KEEP_LON = 1.0
+
+# Share of the final guess that comes from retrieval; the rest comes from the
+# baseline regressor. 1.0 = retrieval only.
+RETRIEVAL_WEIGHT = 0.5
+
+# The baseline regressor predicts standardized lat/lon; these undo that
+# (copied from the professor's tested baseline/model.py).
+BASELINE_MEAN = (39.951938629150390, -75.19157409667969)
+BASELINE_STD = (0.0006589124677702785, 0.00034724801662378013)
 
 
 def knn_gps(sims: torch.Tensor, gps: torch.Tensor, k: int = TOP_K,
@@ -47,11 +66,15 @@ def knn_gps(sims: torch.Tensor, gps: torch.Tensor, k: int = TOP_K,
 
 
 class Model(nn.Module):
-    def __init__(self, weights_path: str | None = None) -> None:
+    def __init__(self, weights_path: Optional[str] = None) -> None:
         super().__init__()
         # weights=None: the pretrained weights are saved in model.pth, no download needed
-        self.backbone = models.resnet18(weights=None)
-        self.backbone.fc = nn.Identity()  # output the 512-d features instead of classes
+        self.backbone = models.resnet50(weights=None)
+        self.backbone.fc = nn.Identity()  # output the 2048-d features instead of classes
+
+        # The professor's baseline: ResNet-18 that outputs (lat, lon) directly
+        self.regressor = models.resnet18(weights=None)
+        self.regressor.fc = nn.Linear(512, 2)
 
         # Buffers are saved in the state_dict, so the index ships inside model.pth
         self.register_buffer("index_feats", torch.zeros(INDEX_SIZE, EMBED_DIM))
@@ -71,7 +94,18 @@ class Model(nn.Module):
 
         x = batch if isinstance(batch, torch.Tensor) else torch.stack(list(batch))
         sims = self.embed(x) @ self.index_feats.T
-        return knn_gps(sims, self.index_gps).tolist()
+        pred = knn_gps(sims, self.index_gps)
+
+        # Pull toward the course center (does nothing when KEEP_LAT = KEEP_LON = 1.0)
+        pred[:, 0] = KEEP_LAT * pred[:, 0] + (1 - KEEP_LAT) * COURSE_CENTER[0]
+        pred[:, 1] = KEEP_LON * pred[:, 1] + (1 - KEEP_LON) * COURSE_CENTER[1]
+
+        # Baseline guess, converted back from standardized units to degrees
+        base = self.regressor(x).double()
+        base = base * torch.tensor(BASELINE_STD, dtype=torch.float64) + torch.tensor(BASELINE_MEAN, dtype=torch.float64)
+
+        pred = RETRIEVAL_WEIGHT * pred + (1 - RETRIEVAL_WEIGHT) * base
+        return pred.tolist()
 
 
 def get_model() -> Model:

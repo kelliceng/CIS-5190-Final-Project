@@ -14,9 +14,16 @@ from preprocess import prepare_data
 
 
 def load_imagenet_backbone(model: Model) -> None:
-    pretrained = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+    pretrained = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
     state = {k: v for k, v in pretrained.state_dict().items() if not k.startswith("fc.")}
     model.backbone.load_state_dict(state)
+
+
+def load_baseline_regressor(model: Model, path: str = "tested baseline/model.pth") -> None:
+    # The course checkpoint's keys look like "backbone.backbone.conv1.weight"
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    state = {k.replace("backbone.backbone.", ""): v for k, v in state.items()}
+    model.regressor.load_state_dict(state)
 
 
 @torch.no_grad()
@@ -37,12 +44,16 @@ def main() -> None:
 
     model = Model()
     load_imagenet_backbone(model)
+    load_baseline_regressor(model)
     model.eval()
 
     model.index_feats.copy_(embed_all(model, X))
     model.index_gps.copy_(y.double())
 
-    torch.save(model.state_dict(), args.output)
+    # float16 halves the file; GPS stays float64 because it needs the precision
+    state = {k: (v.half() if v.is_floating_point() and k != "index_gps" else v)
+             for k, v in model.state_dict().items()}
+    torch.save(state, args.output)
     print(f"Saved index of {len(X)} photos to {args.output}")
 
 
