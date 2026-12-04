@@ -17,8 +17,8 @@ from torch.nn import functional as F
 
 IMAGE_MEAN = [0.485, 0.456, 0.406]
 IMAGE_STD = [0.229, 0.224, 0.225]
-IMAGE_SIZE = (224, 224)
-DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("dinov2_retrieval.pth")
+IMAGE_SIZE = (224, 224)  # Keep the required input resolution.
+DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("dinov2_regions.pth")
 
 # dino model
 MODEL_NAME = "vit_small_patch14_dinov2.lvd142m"
@@ -42,9 +42,20 @@ class DINOv2Retriever(nn.Module):
         self,
         pretrained: bool = False,
         top_k: int = 1,
-        temperature: float = 0.07
+        temperature: float = 0.07,
+        cls_weight: float = 1.0,
+        patch_weight: float = 1.0,
+        region_weight: float = 1.0,
+        neighbor_radius_m: float = 0.0
     ) -> None:
         super().__init__()
+
+        if top_k < 1 or temperature <= 0 or neighbor_radius_m < 0:
+            raise ValueError("Expected top_k >= 1, temperature > 0, radius >= 0")
+        if min(cls_weight, patch_weight, region_weight) < 0:
+            raise ValueError("Feature weights cannot be negative")
+        if cls_weight + patch_weight + region_weight == 0:
+            raise ValueError("At least one feature weight must be positive")
 
         self.encoder = timm.create_model(
             MODEL_NAME,
@@ -57,7 +68,8 @@ class DINOv2Retriever(nn.Module):
         for parameter in self.encoder.parameters():
             parameter.requires_grad_(False)
 
-        feature_dim = self.encoder.num_features
+        # CLS + global patch mean + four spatial regions (six vectors total).
+        feature_dim = 6 * self.encoder.num_features
 
         self.register_buffer(
             "reference_embeddings",
@@ -84,9 +96,45 @@ class DINOv2Retriever(nn.Module):
             torch.tensor(float(temperature))
         )
 
+        # Save descriptor weights and optional GPS filtering with the checkpoint.
+        self.register_buffer(
+            "descriptor_weights",
+            torch.tensor([cls_weight, patch_weight, region_weight], dtype=torch.float32)
+        )
+        self.register_buffer(
+            "neighbor_radius_m",
+            torch.tensor(float(neighbor_radius_m))
+        )
+
     # images to feature vectors
     def encode(self, images: torch.Tensor) -> torch.Tensor:
-        features = self.encoder(images)
+        # Keep DINOv2 patch tokens rather than only its final CLS summary.
+        tokens = self.encoder.forward_features(images)
+        cls_token = tokens[:, 0, :]
+        patches = tokens[:, self.encoder.num_prefix_tokens:, :]
+
+        batch_size, num_patches, dim = patches.shape
+        grid_h, grid_w = self.encoder.patch_embed.grid_size
+        if num_patches != grid_h * grid_w:
+            raise RuntimeError("Unexpected DINOv2 patch layout")
+
+        # Pool the 16x16 patch grid into four 2x2 spatial regions.
+        patch_grid = patches.transpose(1, 2).reshape(batch_size, dim, grid_h, grid_w)
+        regions = F.adaptive_avg_pool2d(patch_grid, (2, 2))
+        regions = regions.flatten(2).transpose(1, 2)
+        patch_mean = patches.mean(dim=1)
+
+        cls_token = F.normalize(cls_token, dim=-1)
+        patch_mean = F.normalize(patch_mean, dim=-1)
+        regions = F.normalize(regions, dim=-1)
+
+        # Balance global features against the four regions as one group.
+        weights = self.descriptor_weights.sqrt()
+        features = torch.cat([
+            cls_token * weights[0],
+            patch_mean * weights[1],
+            regions.flatten(1) * (weights[2] / 2.0),
+        ], dim=1)
         return F.normalize(features, dim=-1)
 
     @torch.no_grad()
@@ -109,6 +157,10 @@ class DINOv2Retriever(nn.Module):
 
         if not torch.isfinite(embeddings).all() or not torch.isfinite(coordinates).all():
             raise ValueError("Reference data contains non-finite values")
+        if torch.any(embeddings.norm(dim=1) < 1e-8):
+            raise ValueError("Reference embeddings cannot be zero vectors")
+        if torch.any(coordinates[:, 0].abs() > 90) or torch.any(coordinates[:, 1].abs() > 180):
+            raise ValueError("GPS coordinates are out of range")
 
         self.reference_embeddings.zero_()
         self.reference_coordinates.zero_()
@@ -130,8 +182,11 @@ class DINOv2Retriever(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         n = int(self.reference_count.item())
 
-        if n == 0:
-            raise RuntimeError("No reference images loaded.")
+        if n < 1 or n > MAX_REFERENCES:
+            raise RuntimeError("No valid reference gallery loaded. Run train.py first.")
+        # Guard against partial loads of an older, incompatible checkpoint.
+        if not torch.any(self.reference_embeddings[:n]):
+            raise RuntimeError("Reference gallery missing or checkpoint incompatible")
 
         # encode query images
         query_embeddings = self.encode(images)
@@ -147,6 +202,17 @@ class DINOv2Retriever(nn.Module):
 
         # retrieve the coordinates of neighbors
         candidates = self.reference_coordinates[indices]
+
+        # Optionally discard candidates too far from the best visual match.
+        if k > 1 and float(self.neighbor_radius_m.item()) > 0:
+            anchor = candidates[:, :1, :]
+            north_m = (candidates[..., 0] - anchor[..., 0]) * 111_195.0
+            east_m = (
+                (candidates[..., 1] - anchor[..., 1]) * 111_195.0
+                * torch.cos(torch.deg2rad(anchor[..., 0]))
+            )
+            within_radius = north_m.square() + east_m.square() <= self.neighbor_radius_m.square()
+            scores = scores.masked_fill(~within_radius, -1e9)
 
         # Weight neighbors by similarity
         weights = torch.softmax(

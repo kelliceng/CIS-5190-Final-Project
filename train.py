@@ -109,11 +109,16 @@ def evaluate(
     )
 
     avg_distance = float(np.mean(distances)) if distances else float("nan")
+    # Median and p90 show typical error and the size of large misses.
+    median_distance = float(np.median(distances)) if distances else float("nan")
+    p90_distance = float(np.percentile(distances, 90)) if distances else float("nan")
 
     return {
         "mae": mae,
         "rmse": rmse,
-        "avg_distance_m": avg_distance
+        "avg_distance_m": avg_distance,
+        "median_distance_m": median_distance,
+        "p90_distance_m": p90_distance
     }
 
 def parse_args() -> argparse.Namespace:
@@ -128,9 +133,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=0.07)
 
+    # Ablations: compare CLS, global patch mean, and regional descriptors.
+    parser.add_argument("--cls-weight", type=float, default=1.0)
+    parser.add_argument("--patch-weight", type=float, default=1.0)
+    parser.add_argument("--region-weight", type=float, default=1.0)
+    parser.add_argument("--neighbor-radius-m", type=float, default=0.0)  # 0 disables filtering.
+
     parser.add_argument(
         "--output",
-        default="dinov2_retrieval.pth",
+        default="dinov2_regions.pth",
         help="Checkpoint path.",
     )
 
@@ -146,15 +157,24 @@ def resolve_device() -> torch.device:
 
 def main() -> None:
     args = parse_args()
+    if args.batch_size < 1:
+        raise ValueError("--batch-size must be positive")
+    if Path(args.train_dir).resolve() == Path(args.val_dir).resolve():
+        raise ValueError("Training and validation paths must differ")
     device = resolve_device()
 
     train_inputs, train_targets = prepare_data(args.train_dir)
     val_inputs, val_targets = prepare_data(args.val_dir)
+    print(f"Training images: {len(train_inputs)}; validation images: {len(val_inputs)}; device: {device}")
 
     model = DINOv2Retriever(
         pretrained=True,
         top_k=args.top_k,
-        temperature=args.temperature
+        temperature=args.temperature,
+        cls_weight=args.cls_weight,
+        patch_weight=args.patch_weight,
+        region_weight=args.region_weight,
+        neighbor_radius_m=args.neighbor_radius_m
     ).to(device)
     
     build_reference_database(
@@ -177,7 +197,9 @@ def main() -> None:
         f"References: {int(model.reference_count.item())} "
         f"- val_mae: {metrics['mae']:.4f} "
         f"- val_rmse: {metrics['rmse']:.4f} "
-        f"- val_avg_distance_m: {metrics['avg_distance_m']:.2f}"
+        f"- val_avg_distance_m: {metrics['avg_distance_m']:.2f} "
+        f"- val_median_distance_m: {metrics['median_distance_m']:.2f} "
+        f"- val_p90_distance_m: {metrics['p90_distance_m']:.2f}"
     )
 
     output_path = Path(args.output)
