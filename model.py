@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Iterable, List, Sequence
 
@@ -10,18 +11,21 @@ from PIL import Image, ImageOps
 from torch import nn
 from torchvision import transforms
 
-# pretrained DINOv2 vision transformer, pretrained weights
-import timm
-# PyTorch operations
+# Pure PyTorch DINOv2 backbone; no timm dependency at inference.
 from torch.nn import functional as F
 
 IMAGE_MEAN = [0.485, 0.456, 0.406]
 IMAGE_STD = [0.229, 0.224, 0.225]
 IMAGE_SIZE = (224, 224)  # Keep the required input resolution.
-DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("dinov2_regions.pth")
+DEFAULT_WEIGHTS_PATH = Path(__file__).with_name("dinov2_base_gem.pth")
 
 # dino model
-MODEL_NAME = "vit_small_patch14_dinov2.lvd142m"
+MODEL_NAME = "dinov2_vitb14"
+# Official Meta checkpoint; downloaded during training only, never by the evaluator.
+PRETRAINED_URL = (
+    "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/"
+    "dinov2_vitb14_pretrain.pth"
+)
 MAX_REFERENCES = 2048
 
 # proper sizing
@@ -35,6 +39,103 @@ def get_inference_transform() -> transforms.Compose:
         ]
     )
 
+# Pure-PyTorch ViT-B/14 with state_dict keys matching the official DINOv2 checkpoint.
+class _DINOv2Attention(nn.Module):
+    def __init__(self, dim: int = 768, heads: int = 12) -> None:
+        super().__init__()
+        self.heads = heads
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, d = x.shape
+        qkv = self.qkv(x).reshape(b, n, 3, self.heads, d // self.heads)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        x = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+        return self.proj(x.transpose(1, 2).reshape(b, n, d))
+
+
+class _DINOv2MLP(nn.Module):
+    def __init__(self, dim: int = 768) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(dim, dim * 4)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(dim * 4, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class _DINOv2LayerScale(nn.Module):
+    def __init__(self, dim: int = 768) -> None:
+        super().__init__()
+        self.gamma = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.gamma * x
+
+
+class _DINOv2Block(nn.Module):
+    def __init__(self, dim: int = 768) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.attn = _DINOv2Attention(dim)
+        self.ls1 = _DINOv2LayerScale(dim)
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = _DINOv2MLP(dim)
+        self.ls2 = _DINOv2LayerScale(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.ls1(self.attn(self.norm1(x)))
+        return x + self.ls2(self.mlp(self.norm2(x)))
+
+
+class _DINOv2PatchEmbed(nn.Module):
+    def __init__(self, dim: int = 768) -> None:
+        super().__init__()
+        self.grid_size = (IMAGE_SIZE[0] // 14, IMAGE_SIZE[1] // 14)
+        self.proj = nn.Conv2d(3, dim, kernel_size=14, stride=14)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x).flatten(2).transpose(1, 2)
+
+
+class _DINOv2Backbone(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.num_features = 768  # ViT-B/14; 12 transformer blocks, 12 attention heads.
+        self.patch_embed = _DINOv2PatchEmbed()
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, 768))
+        self.mask_token = nn.Parameter(torch.zeros(1, 768))
+        # Official pretrained positional embeddings are for 518x518 (37x37 patches).
+        self.pos_embed = nn.Parameter(torch.zeros(1, 37 * 37 + 1, 768))
+        self.blocks = nn.ModuleList([_DINOv2Block() for _ in range(12)])
+        self.norm = nn.LayerNorm(768, eps=1e-6)
+
+    def forward_features(self, images: torch.Tensor, need_intermediate: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if images.shape[-2:] != IMAGE_SIZE:
+            raise ValueError("The leaderboard requires 224x224 images")
+        patches = self.patch_embed(images)
+        b, n, d = patches.shape
+        x = torch.cat([self.cls_token.expand(b, -1, -1), patches], dim=1)
+        # Interpolate official 37x37 positional embeddings to the required 16x16 grid.
+        pos = self.pos_embed[:, 1:].reshape(1, 37, 37, d).permute(0, 3, 1, 2)
+        scale = ((self.patch_embed.grid_size[0] + 0.1) / 37,
+                 (self.patch_embed.grid_size[1] + 0.1) / 37)
+        pos = F.interpolate(pos.float(), scale_factor=scale, mode="bicubic")
+        pos = pos.permute(0, 2, 3, 1).reshape(1, n, d)
+        x = x + torch.cat([self.pos_embed[:, :1], pos], dim=1).to(x.dtype)
+        intermediate = None
+        for i, block in enumerate(self.blocks):
+            x = block(x)
+            if i == 8 and need_intermediate:  # Optional extra spatial tokens, same pass.
+                intermediate = x
+        return self.norm(x), self.norm(intermediate) if intermediate is not None else None
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        return self.forward_features(images)[0][:, 0]
+
+
 # dino encoder
 class DINOv2Retriever(nn.Module):
 
@@ -46,7 +147,12 @@ class DINOv2Retriever(nn.Module):
         cls_weight: float = 1.0,
         patch_weight: float = 1.0,
         region_weight: float = 1.0,
-        neighbor_radius_m: float = 0.0
+        neighbor_radius_m: float = 0.0,
+        pooling: str = "gem",
+        gem_p: float = 3.0,
+        intermediate_weight: float = 0.0,
+        projection_dim: int = 128,
+        pretrained_path: str | Path | None = None
     ) -> None:
         super().__init__()
 
@@ -56,20 +162,39 @@ class DINOv2Retriever(nn.Module):
             raise ValueError("Feature weights cannot be negative")
         if cls_weight + patch_weight + region_weight == 0:
             raise ValueError("At least one feature weight must be positive")
+        if pooling not in ("mean", "gem") or gem_p <= 0:
+            raise ValueError("Expected pooling='mean' or 'gem' and gem_p > 0")
+        if not 0 <= intermediate_weight <= 1 or projection_dim < 1:
+            raise ValueError("Invalid intermediate weight or projection dimension")
 
-        self.encoder = timm.create_model(
-            MODEL_NAME,
-            pretrained=pretrained,
-            num_classes=0,
-            img_size=IMAGE_SIZE[0]
-        )
+        self.encoder = _DINOv2Backbone()
+        if pretrained:
+            # Download only during training; optional local file avoids repeat downloads.
+            if pretrained_path:
+                weights = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+            else:
+                weights = torch.hub.load_state_dict_from_url(
+                    PRETRAINED_URL, map_location="cpu", weights_only=True, progress=True
+                )
+            self.encoder.load_state_dict(weights, strict=True)
 
         # don't fully retrain
         for parameter in self.encoder.parameters():
             parameter.requires_grad_(False)
 
-        # CLS + global patch mean + four spatial regions (six vectors total).
+        # CLS + global patch pool + four spatial regions (six vectors total).
         feature_dim = 6 * self.encoder.num_features
+        # Small residual projection head: optional GPS-supervised metric adaptation.
+        self.projector = nn.Sequential(
+            nn.Linear(feature_dim, projection_dim, bias=False),
+            nn.GELU(),
+            nn.Linear(projection_dim, feature_dim, bias=False),
+        )
+        nn.init.zeros_(self.projector[-1].weight)  # Starts as an identity residual.
+        self.register_buffer("projection_enabled", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("pooling_mode", torch.tensor(1 if pooling == "gem" else 0))
+        self.register_buffer("gem_p", torch.tensor(float(gem_p)))
+        self.register_buffer("intermediate_weight", torch.tensor(float(intermediate_weight)))
 
         self.register_buffer(
             "reference_embeddings",
@@ -107,35 +232,49 @@ class DINOv2Retriever(nn.Module):
         )
 
     # images to feature vectors
+    def _pool(self, grid: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+        if int(self.pooling_mode.item()) == 0:
+            return F.adaptive_avg_pool2d(grid, size)
+        # GeM pooling emphasizes distinctive local activations (including signed features).
+        positive = F.softplus(grid).clamp_min(1e-6)
+        p = self.gem_p.clamp_min(1e-3)
+        return F.adaptive_avg_pool2d(positive.pow(p), size).pow(1.0 / p)
+
     def encode(self, images: torch.Tensor) -> torch.Tensor:
-        # Keep DINOv2 patch tokens rather than only its final CLS summary.
-        tokens = self.encoder.forward_features(images)
+        # Final + optional intermediate patch tokens from one PyTorch forward pass.
+        use_intermediate = float(self.intermediate_weight.item()) > 0
+        tokens, intermediate = self.encoder.forward_features(images, use_intermediate)
         cls_token = tokens[:, 0, :]
-        patches = tokens[:, self.encoder.num_prefix_tokens:, :]
+        patches = tokens[:, 1:, :]
+        if use_intermediate:
+            mix = self.intermediate_weight
+            patches = (1 - mix) * patches + mix * intermediate[:, 1:, :]
 
         batch_size, num_patches, dim = patches.shape
         grid_h, grid_w = self.encoder.patch_embed.grid_size
         if num_patches != grid_h * grid_w:
             raise RuntimeError("Unexpected DINOv2 patch layout")
 
-        # Pool the 16x16 patch grid into four 2x2 spatial regions.
         patch_grid = patches.transpose(1, 2).reshape(batch_size, dim, grid_h, grid_w)
-        regions = F.adaptive_avg_pool2d(patch_grid, (2, 2))
+        regions = self._pool(patch_grid, (2, 2))
         regions = regions.flatten(2).transpose(1, 2)
-        patch_mean = patches.mean(dim=1)
+        patch_mean = self._pool(patch_grid, (1, 1)).flatten(1)
 
         cls_token = F.normalize(cls_token, dim=-1)
         patch_mean = F.normalize(patch_mean, dim=-1)
         regions = F.normalize(regions, dim=-1)
 
-        # Balance global features against the four regions as one group.
+        # Preserve the existing balanced global/regional descriptor layout.
         weights = self.descriptor_weights.sqrt()
         features = torch.cat([
             cls_token * weights[0],
             patch_mean * weights[1],
             regions.flatten(1) * (weights[2] / 2.0),
         ], dim=1)
-        return F.normalize(features, dim=-1)
+        features = F.normalize(features, dim=-1)
+        if int(self.projection_enabled.item()):
+            features = F.normalize(features + self.projector(features), dim=-1)
+        return features
 
     @torch.no_grad()
     def set_reference_data(

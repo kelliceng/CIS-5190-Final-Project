@@ -67,6 +67,106 @@ def build_reference_database(
     model.set_reference_data(embeddings, targets)
 
 
+# GPS-supervised contrastive fine-tuning: learn to distinguish nearby-looking locations.
+def gps_distance_matrix(coordinates: torch.Tensor) -> torch.Tensor:
+    lat = torch.deg2rad(coordinates[:, 0])
+    lon = torch.deg2rad(coordinates[:, 1])
+    dlat = lat[:, None] - lat[None, :]
+    dlon = lon[:, None] - lon[None, :]
+    h = (
+        torch.sin(dlat / 2).square()
+        + torch.cos(lat[:, None]) * torch.cos(lat[None, :])
+        * torch.sin(dlon / 2).square()
+    )
+    return 2 * 6_371_000.0 * torch.asin(h.clamp(0, 1).sqrt())
+
+
+def fine_tune_metric(
+    model: DINOv2Retriever,
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+    epochs: int,
+    lr: float,
+    positive_radius_m: float,
+    negative_radius_m: float,
+    fine_tune_blocks: int,
+    metric_temperature: float,
+) -> None:
+    if epochs <= 0:
+        return
+    if batch_size < 4 or batch_size % 2:
+        raise ValueError("Metric training needs an even --batch-size >= 4")
+    if not (0 < positive_radius_m < negative_radius_m):
+        raise ValueError("Expected 0 < positive radius < negative radius")
+    if not 0 <= fine_tune_blocks <= len(model.encoder.blocks):
+        raise ValueError("Invalid --fine-tune-blocks")
+
+    # Each training batch contains real positive pairs sampled using GPS labels.
+    distances = gps_distance_matrix(targets.cpu().float())
+    same_image = torch.eye(len(targets), dtype=torch.bool)
+    positive_pairs = ((distances <= positive_radius_m) & ~same_image).triu(1).nonzero()
+    if len(positive_pairs) == 0:
+        raise ValueError("No positive GPS pairs: increase --positive-radius-m or add views")
+    if not (distances >= negative_radius_m).any():
+        raise ValueError("No negative GPS pairs: reduce --negative-radius-m")
+
+    model.projection_enabled.fill_(1)
+    for parameter in model.encoder.parameters():
+        parameter.requires_grad_(False)
+    for block in model.encoder.blocks[-fine_tune_blocks:] if fine_tune_blocks else []:
+        for parameter in block.parameters():
+            parameter.requires_grad_(True)
+
+    params = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+    steps = max(1, len(inputs) // batch_size)
+    updates = 0
+
+    for epoch in range(epochs):
+        model.train()
+        losses = []
+        for _ in range(steps):
+            # Ensure two or more geographically distinct locations are represented.
+            for _attempt in range(20):
+                chosen = positive_pairs[torch.randint(len(positive_pairs), (batch_size // 2,))]
+                indices = chosen.flatten()
+                labels = targets[indices].to(device)
+                separations = gps_distance_matrix(labels.float())
+                positives = (separations <= positive_radius_m) & (
+                    ~torch.eye(batch_size, device=device, dtype=torch.bool)
+                )
+                negatives = separations >= negative_radius_m
+                valid_rows = positives.any(dim=1) & negatives.any(dim=1)
+                if valid_rows.any():
+                    break
+            else:
+                raise ValueError("Cannot form contrasting GPS batches; check label coverage")
+
+            embeddings = model.encode(inputs[indices].to(device))
+            scores = embeddings @ embeddings.T / metric_temperature
+            usable_pairs = positives | negatives
+            scores = scores - scores.max(dim=1, keepdim=True).values.detach()
+            log_denom = torch.logsumexp(
+                scores.masked_fill(~usable_pairs, -1e9), dim=1
+            )
+            pos_log_prob = (scores - log_denom[:, None]) * positives
+            loss_per_image = -pos_log_prob.sum(dim=1) / positives.sum(dim=1).clamp_min(1)
+            loss = loss_per_image[valid_rows].mean()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            updates += 1
+            losses.append(loss.item())
+        print(f"Metric epoch {epoch + 1}/{epochs}: contrastive loss {np.mean(losses):.4f}")
+
+    if updates == 0:
+        raise RuntimeError("Metric training produced no optimizer updates")
+    model.eval()
+
+
+
 def evaluate(
     # switched for dino
     model: DINOv2Retriever,
@@ -139,9 +239,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--region-weight", type=float, default=1.0)
     parser.add_argument("--neighbor-radius-m", type=float, default=0.0)  # 0 disables filtering.
 
+    # Patch-token aggregation; GeM emphasizes distinctive local activations.
+    parser.add_argument("--pooling", choices=["mean", "gem"], default="gem")
+    parser.add_argument("--gem-p", type=float, default=3.0)
+    parser.add_argument("--intermediate-weight", type=float, default=0.0)
+    parser.add_argument("--pretrained-weights", default=None,
+                        help="Optional local official DINOv2-Base checkpoint")
+
+    # Optional location-aware SupCon training, with backbone frozen by default.
+    parser.add_argument("--metric-epochs", type=int, default=0)
+    parser.add_argument("--metric-lr", type=float, default=1e-4)
+    parser.add_argument("--positive-radius-m", type=float, default=5.0)
+    parser.add_argument("--negative-radius-m", type=float, default=25.0)
+    parser.add_argument("--fine-tune-blocks", type=int, default=0)
+    parser.add_argument("--metric-temperature", type=float, default=0.07)
+
     parser.add_argument(
         "--output",
-        default="dinov2_regions.pth",
+        default="dinov2_base_gem.pth",
         help="Checkpoint path.",
     )
 
@@ -157,8 +272,8 @@ def resolve_device() -> torch.device:
 
 def main() -> None:
     args = parse_args()
-    if args.batch_size < 1:
-        raise ValueError("--batch-size must be positive")
+    if args.batch_size < 1 or args.metric_epochs < 0 or args.metric_temperature <= 0:
+        raise ValueError("Invalid batch size, metric epochs, or metric temperature")
     if Path(args.train_dir).resolve() == Path(args.val_dir).resolve():
         raise ValueError("Training and validation paths must differ")
     device = resolve_device()
@@ -174,9 +289,21 @@ def main() -> None:
         cls_weight=args.cls_weight,
         patch_weight=args.patch_weight,
         region_weight=args.region_weight,
-        neighbor_radius_m=args.neighbor_radius_m
+        neighbor_radius_m=args.neighbor_radius_m,
+        pooling=args.pooling,
+        gem_p=args.gem_p,
+        intermediate_weight=args.intermediate_weight,
+        pretrained_path=args.pretrained_weights
     ).to(device)
-    
+
+    # Train the projection head (and optionally the last backbone blocks) first.
+    fine_tune_metric(
+        model, train_inputs, train_targets, args.batch_size, device,
+        args.metric_epochs, args.metric_lr, args.positive_radius_m,
+        args.negative_radius_m, args.fine_tune_blocks, args.metric_temperature
+    )
+
+    # Build gallery after metric training, so its features match the final encoder.
     build_reference_database(
         model,
         train_inputs,
