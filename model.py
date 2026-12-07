@@ -18,7 +18,7 @@ from torchvision import models
 
 # Must equal the number of photos in the index (build_index.py checks this).
 # The grader only loads saved tensors whose shape matches, so this can't be dynamic.
-INDEX_SIZE = 534
+INDEX_SIZE = 815
 EMBED_DIM = 2048  # ResNet-50 feature size
 
 TOP_K = 20
