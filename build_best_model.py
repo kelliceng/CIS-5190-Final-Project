@@ -5,7 +5,7 @@ It loads the pretrained weights, turns every photo in our dataset into features,
 and saves weights + features + GPS into one model.pth for the leaderboard.
 
 Usage:
-    python build_best_model.py --folder submissions/09_12-06_final --csv data/index_1187.csv
+    python build_best_model.py --folder submissions/11_12-07_tuned --csv data/index_1187.csv
 """
 import argparse
 import sys
@@ -17,7 +17,7 @@ DINO_URL = "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/dinov2_vitb14_pr
 BASELINE_PATH = "tested baseline/model.pth"
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--folder", default="submissions/09_12-06_final")
+parser.add_argument("--folder", default="submissions/11_12-07_tuned")
 parser.add_argument("--csv", default="data/index_1187.csv")
 args = parser.parse_args()
 
