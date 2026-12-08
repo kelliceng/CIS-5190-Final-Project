@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Model weights (large; share separately or submit to the leaderboard)
+*.pth
+*.pt
+
+# Photos live on a shared drive / Hugging Face, not in git
+data/
+newtrainfolder/
