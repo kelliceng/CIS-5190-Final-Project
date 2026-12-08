@@ -102,9 +102,9 @@ with right:
         else:
             st.caption("This photograph has no readable GPS EXIF metadata; prediction still works.")
 
-        markers = [{"lat": pred[0], "lon": pred[1], "color": "#E65759", "size": 90}]
+        markers = [{"lat": pred[0], "lon": pred[1], "color": "#E6575980", "size": 9}]
         if truth and show_truth:
-            markers.append({"lat": truth[0], "lon": truth[1], "color": "#2A78CB", "size": 90})
+            markers.append({"lat": truth[0], "lon": truth[1], "color": "#2A78CB80", "size": 9})
         st.map(
             pd.DataFrame(markers), latitude="lat", longitude="lon",
             color="color", size="size", zoom=18, height=480,
